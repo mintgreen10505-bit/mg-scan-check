@@ -57,6 +57,7 @@
 </div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
 <script>
 const KEY = 'mg-交寄核對-' + new Date().toLocaleDateString('sv');
 let st = Object.assign({ codes: [], need: '', list: '', pdf: [] }, JSON.parse(localStorage.getItem(KEY) || '{}'));
@@ -122,23 +123,65 @@ $('undo').onclick = () => { const c = st.codes.pop(); save(); render(); say(c ? 
 $('copy').onclick = () => { navigator.clipboard.writeText(st.codes.join('\n')); say('已複製已掃清單', 'ok'); scan.focus(); };
 $('reset').onclick = () => { if (st.codes.length && !$('reset').dataset.armed) { $('reset').dataset.armed = 1; $('reset').textContent = '再按一次確定清空'; setTimeout(() => { delete $('reset').dataset.armed; $('reset').textContent = '今天重來（清空）'; }, 3000); return; }
   st = { codes: [], need: '', list: '', pdf: [] }; save(); render(); say('已清空', 'warn'); scan.focus(); };
+// 一頁可能有好幾張標籤：找到一個 QR 就塗白再找，直到找不到
+async function renderQR(page) {
+  if (!window.jsQR) return [];
+  const vp = page.getViewport({ scale: 3 });
+  const cv = document.createElement('canvas'); cv.width = vp.width; cv.height = vp.height;
+  const ctx = cv.getContext('2d', { willReadFrequently: true });
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cv.width, cv.height);
+  await page.render({ canvasContext: ctx, viewport: vp }).promise;
+  return scanCanvas(cv);
+}
+function scanCanvas(cv) {
+  // 整頁、再切成 2×2、3×3 等小區塊（互相重疊）各找一次；每塊找到就塗白再找
+  const found = new Set(), W = cv.width, H = cv.height;
+  for (const [nx, ny] of [[1,1],[1,2],[2,1],[2,2],[2,3],[3,2],[3,3],[4,4]]) {
+    const tw = W / nx, th = H / ny;
+    for (let ix = 0; ix < nx; ix++) for (let iy = 0; iy < ny; iy++) {
+      const x0 = Math.max(0, Math.floor(ix * tw - tw * .2)), y0 = Math.max(0, Math.floor(iy * th - th * .2));
+      const w = Math.min(W, Math.ceil((ix + 1) * tw + tw * .2)) - x0, h = Math.min(H, Math.ceil((iy + 1) * th + th * .2)) - y0;
+      const t = document.createElement('canvas'); t.width = w; t.height = h;
+      const c = t.getContext('2d', { willReadFrequently: true }); c.drawImage(cv, x0, y0, w, h, 0, 0, w, h);
+      for (let k = 0; k < 8; k++) {
+        const r = jsQR(c.getImageData(0, 0, w, h).data, w, h, { inversionAttempts: 'dontInvert' });
+        if (!r || !r.data) break;
+        const v = norm(r.data); if (v) found.add(v);
+        const L = r.location, xs = [L.topLeftCorner.x, L.topRightCorner.x, L.bottomLeftCorner.x, L.bottomRightCorner.x], ys = [L.topLeftCorner.y, L.topRightCorner.y, L.bottomLeftCorner.y, L.bottomRightCorner.y];
+        const qx = Math.min(...xs), qy = Math.min(...ys), qw = Math.max(...xs) - qx, qh = Math.max(...ys) - qy;
+        c.fillStyle = '#fff'; c.fillRect(qx - qw * .2, qy - qh * .2, qw * 1.4, qh * 1.4);
+      }
+    }
+  }
+  return [...found];
+}
 $('pdf').addEventListener('change', async e => {
   const files = [...e.target.files]; if (!files.length) return;
   if (!window.pdfjsLib) { $('pdfMsg').textContent = '讀 PDF 的工具沒載入（要連網路），請改用下面「貼上蝦皮清單」'; return; }
   pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-  const out = []; let pages = 0;
+  const out = [], qr = []; let pages = 0;
   for (const f of files) {
     $('pdfMsg').textContent = '讀取中：' + f.name;
     const doc = await pdfjsLib.getDocument({ data: await f.arrayBuffer() }).promise;
     for (let i = 1; i <= doc.numPages; i++) {
-      const tc = await (await doc.getPage(i)).getTextContent();
+      const page = await doc.getPage(i);
+      const tag = (files.length > 1 ? f.name.replace(/\.pdf$/i, '') + ' ' : '') + '第 ' + i + ' 頁';
+      $('pdfMsg').textContent = '找 QR code 中：' + tag;
+      (await renderQR(page)).forEach(c => qr.push({ c, p: tag }));
+      const tc = await page.getTextContent();
       const txt = normT(tc.items.map(t => t.str).join(' '));
       (txt.match(/[A-Z0-9]{10,}/g) || []).filter(c => !/^\d{10}$/.test(c)).forEach(c => out.push({ c, p: (files.length > 1 ? f.name.replace(/\.pdf$/i, '') + ' ' : '') + '第 ' + i + ' 頁' }));
       pages++;
     }
   }
-  st.pdf = out; save(); render();
-  $('pdfMsg').textContent = '讀好了：' + files.length + ' 個檔、' + pages + ' 頁。開始掃第一張後，下面就會列出沒掃到的';
+  // 找得到 QR code 就以 QR 為準（和掃碼槍讀到的一樣）；找不到才用標籤上的文字
+  const uniq = [...new Map(qr.map(x => [x.c, x])).values()];
+  st.pdf = uniq.length ? uniq : out;
+  if (uniq.length) st.need = String(uniq.length);
+  save(); render();
+  $('pdfMsg').textContent = uniq.length
+    ? '讀好了：' + pages + ' 頁，找到 ' + uniq.length + ' 個 QR code，應交已自動填 ' + uniq.length + ' 件'
+    : '讀好了：' + pages + ' 頁，但找不到 QR code，改用標籤上的文字比對；應交請自己填';
   e.target.value = ''; scan.focus();
 });
 render(); scan.focus();
