@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>交寄核對（快速版）</title>
+<meta name="claude:search" content="出貨前用掃碼槍逐件掃寄件標籤的核對頁。上傳寄件標籤 PDF，掃描後顯示已掃與應交件數、重複與不在清單的提示，並列出沒掃到的編號。簡單的綠色工具頁，類似倉庫出貨檢核表。">
+<style>
+  body { font-family: "Microsoft JhengHei", sans-serif; margin: 0; padding: 16px; background: #f4fbf8; color: #222; }
+  h1 { font-size: 22px; margin: 0 0 12px; color: #2a8c6e; }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+  .big { font-size: 44px; font-weight: bold; }
+  .box { background: #fff; border-radius: 10px; padding: 14px; box-shadow: 0 1px 4px rgba(0,0,0,.08); margin-bottom: 12px; }
+  #scan { font-size: 28px; width: 100%; box-sizing: border-box; padding: 10px; border: 3px solid #2a8c6e; border-radius: 8px; }
+  #msg { font-size: 26px; font-weight: bold; min-height: 36px; margin-top: 8px; }
+  .ok { color: #1a7f37; } .bad { color: #d1242f; } .warn { color: #bf6a00; }
+  input[type=number] { font-size: 24px; width: 110px; padding: 4px; }
+  button { font-size: 18px; padding: 8px 14px; border-radius: 8px; border: 1px solid #aaa; background: #fff; cursor: pointer; }
+  textarea { width: 100%; box-sizing: border-box; height: 90px; font-size: 14px; }
+  ol { margin: 6px 0 0; padding-left: 28px; max-height: 300px; overflow: auto; font-family: Consolas, monospace; font-size: 16px; }
+  #missing li { color: #d1242f; font-weight: bold; }
+  .hint { color: #666; font-size: 14px; }
+</style>
+</head>
+<body>
+<h1>交寄核對（快速版）</h1>
+
+<div class="box">
+  <div class="row">
+    <span>應交</span><input type="number" id="need" min="0" placeholder="件數"><span>件</span>
+    <span style="margin-left:20px">已掃</span><span class="big" id="cnt">0</span>
+    <span>／</span><span class="big" id="needShow">?</span>
+    <span class="big" id="left"></span>
+  </div>
+  <input id="scan" autocomplete="off" placeholder="游標放這裡，用掃碼槍掃寄件單 QR">
+  <div id="msg"></div>
+  <div class="hint">掃不出字或亂碼：先按 Shift 切成英文輸入法。點到別的地方後，再點一下上面的框。</div>
+</div>
+
+<div class="box">
+  <b>1. 上傳今天的寄件標籤 PDF</b>（蝦皮批次出貨印單的那個檔，可一次選多個）<br>
+  <input type="file" id="pdf" accept="application/pdf" multiple style="font-size:18px;margin:8px 0">
+  <div id="pdfMsg" class="hint">只在這台電腦讀檔，不上傳、不存買家資料（只記編號）</div>
+  <details><summary class="hint">讀不到 PDF 時：改成貼上蝦皮清單文字</summary>
+  <textarea id="list" placeholder="在蝦皮待出貨／批次出貨頁全選複製，貼到這裡"></textarea></details>
+  <b>2. 掃完看這裡</b><div>沒掃到：<span id="missCnt">—</span></div>
+  <ol id="missing"></ol>
+</div>
+
+<div class="box">
+  <div class="row"><b>已掃清單</b>
+    <button id="undo">刪掉最後一筆</button>
+    <button id="copy">複製清單</button>
+    <button id="reset">今天重來（清空）</button>
+  </div>
+  <ol id="done" reversed></ol>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script>
+const KEY = 'mg-交寄核對-' + new Date().toLocaleDateString('sv');
+let st = Object.assign({ codes: [], need: '', list: '', pdf: [] }, JSON.parse(localStorage.getItem(KEY) || '{}'));
+const $ = id => document.getElementById(id);
+const save = () => localStorage.setItem(KEY, JSON.stringify(st));
+const norm = s => s.replace(/[\uFF01-\uFF5E]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0)).replace(/\s+/g, '').toUpperCase();
+const normT = s => s.replace(/[\uFF01-\uFF5E]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0)).toUpperCase();
+
+let ac;
+function beep(ok) {
+  try { ac = ac || new AudioContext(); const o = ac.createOscillator(), g = ac.createGain();
+    o.frequency.value = ok ? 1200 : 300; o.connect(g); g.connect(ac.destination); g.gain.value = .2;
+    o.start(); o.stop(ac.currentTime + (ok ? .08 : .5)); } catch (e) {}
+}
+function say(t, cls) { const m = $('msg'); m.textContent = t; m.className = cls; }
+
+const pageOf = {};
+function expected() {
+  const toks = [];
+  st.pdf.forEach(x => { toks.push(x.c); if (!pageOf[x.c]) pageOf[x.c] = x.p; });
+  toks.push(...(normT(st.list).match(/[A-Z0-9]{10,}/g) || []).filter(c => !/^\d{10}$/.test(c)));
+  if (!toks.length) return null;
+  // 只比對和已掃編號同開頭（前 2 碼）的，避免把訂單編號等別的數字當成沒掃到
+  const pre = new Set(st.codes.map(c => c.slice(0, 2)));
+  const t = pre.size ? toks.filter(x => pre.has(x.slice(0, 2))) : toks;
+  return [...new Set(t)];
+}
+
+function render() {
+  const n = st.codes.length, need = parseInt(st.need, 10);
+  $('cnt').textContent = n; $('need').value = st.need;
+  $('needShow').textContent = need > 0 ? need : '?';
+  const l = $('left');
+  if (need > 0) { const d = need - n;
+    l.textContent = d > 0 ? `　還差 ${d}` : d === 0 ? '　✅ 齊了' : `　多 ${-d}`;
+    l.className = 'big ' + (d === 0 ? 'ok' : 'bad'); } else l.textContent = '';
+  $('done').innerHTML = st.codes.slice().reverse().map(c => `<li>${c}</li>`).join('');
+  $('list').value = st.list;
+  const ex = expected();
+  if (!ex || !st.codes.length) { $('missCnt').textContent = '—'; $('missing').innerHTML = ''; }
+  else { const s = new Set(st.codes), miss = ex.filter(x => !s.has(x));
+    $('missCnt').textContent = miss.length ? `${miss.length} 筆` : '0 筆 ✅';
+    $('missing').innerHTML = miss.map(c => `<li>${c}${pageOf[c] ? `（${pageOf[c]}）` : ''}</li>`).join(''); }
+}
+
+function add(raw) {
+  const c = norm(raw);
+  if (c.length < 6) { if (c) { say('讀不到完整編號，請再掃一次', 'bad'); beep(false); } return; }
+  if (st.codes.includes(c)) { say(`⚠ 重複！這張掃過了：${c}`, 'bad'); beep(false); return; }
+  const ex = expected();
+  if (ex && ex.length && !ex.includes(c)) { say(`⚠ 不是今天標籤裡的單：${c}（沒算進去）`, 'bad'); beep(false); return; }
+  st.codes.push(c); save(); render();
+  { say(`✓ 第 ${st.codes.length} 件：${c}`, 'ok'); beep(true); }
+}
+
+const scan = $('scan'); let timer;
+scan.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); clearTimeout(timer); add(scan.value); scan.value = ''; } });
+// 掃碼槍沒設定 Enter 時：停 300 毫秒自動送出
+scan.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => { if (scan.value) { add(scan.value); scan.value = ''; } }, 300); });
+$('need').addEventListener('input', e => { st.need = e.target.value; save(); render(); });
+$('list').addEventListener('input', e => { st.list = e.target.value; save(); render(); });
+$('undo').onclick = () => { const c = st.codes.pop(); save(); render(); say(c ? `已刪掉：${c}` : '沒有可刪的', 'warn'); scan.focus(); };
+$('copy').onclick = () => { navigator.clipboard.writeText(st.codes.join('\n')); say('已複製已掃清單', 'ok'); scan.focus(); };
+$('reset').onclick = () => { if (st.codes.length && !$('reset').dataset.armed) { $('reset').dataset.armed = 1; $('reset').textContent = '再按一次確定清空'; setTimeout(() => { delete $('reset').dataset.armed; $('reset').textContent = '今天重來（清空）'; }, 3000); return; }
+  st = { codes: [], need: '', list: '', pdf: [] }; save(); render(); say('已清空', 'warn'); scan.focus(); };
+$('pdf').addEventListener('change', async e => {
+  const files = [...e.target.files]; if (!files.length) return;
+  if (!window.pdfjsLib) { $('pdfMsg').textContent = '讀 PDF 的工具沒載入（要連網路），請改用下面「貼上蝦皮清單」'; return; }
+  pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+  const out = []; let pages = 0;
+  for (const f of files) {
+    $('pdfMsg').textContent = '讀取中：' + f.name;
+    const doc = await pdfjsLib.getDocument({ data: await f.arrayBuffer() }).promise;
+    for (let i = 1; i <= doc.numPages; i++) {
+      const tc = await (await doc.getPage(i)).getTextContent();
+      const txt = normT(tc.items.map(t => t.str).join(' '));
+      (txt.match(/[A-Z0-9]{10,}/g) || []).filter(c => !/^\d{10}$/.test(c)).forEach(c => out.push({ c, p: (files.length > 1 ? f.name.replace(/\.pdf$/i, '') + ' ' : '') + '第 ' + i + ' 頁' }));
+      pages++;
+    }
+  }
+  st.pdf = out; save(); render();
+  $('pdfMsg').textContent = '讀好了：' + files.length + ' 個檔、' + pages + ' 頁。開始掃第一張後，下面就會列出沒掃到的';
+  e.target.value = ''; scan.focus();
+});
+render(); scan.focus();
+</script>
+</body>
+</html>
